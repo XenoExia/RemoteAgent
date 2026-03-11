@@ -1,0 +1,13 @@
+{
+  "name": "opencode-telegram-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Telegram bridge for remotely supervising and continuing local OpenCode sessions.",
+  "scripts": {
+    "start": "node src/index.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
