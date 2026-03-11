@@ -1,0 +1,6 @@
+[Unit]
+Description=OpenCode Telegram bridge stack
+Wants=opencode-serve.service opencode-telegram-bridge.service
+
+[Install]
+WantedBy=default.target

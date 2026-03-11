@@ -1,0 +1,16 @@
+[Unit]
+Description=Telegram bridge for OpenCode
+After=opencode-serve.service
+Wants=opencode-serve.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/xenozy/project/opencode-telegram-bridge
+ExecStart=/home/xenozy/.nvm/versions/node/v24.14.0/bin/node src/index.mjs
+Restart=always
+RestartSec=5
+StandardOutput=append:/home/xenozy/project/opencode-telegram-bridge/bridge-runtime.log
+StandardError=append:/home/xenozy/project/opencode-telegram-bridge/bridge-runtime.log
+
+[Install]
+WantedBy=opencode-telegram-stack.target

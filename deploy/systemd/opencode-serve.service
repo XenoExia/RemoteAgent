@@ -1,0 +1,16 @@
+[Unit]
+Description=OpenCode HTTP service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/xenozy/project/opencode-telegram-bridge
+ExecStart=/home/xenozy/.opencode/bin/opencode serve --hostname 127.0.0.1 --port 4096
+Restart=always
+RestartSec=5
+StandardOutput=append:/home/xenozy/project/opencode-telegram-bridge/opencode-serve-runtime.log
+StandardError=append:/home/xenozy/project/opencode-telegram-bridge/opencode-serve-runtime.log
+
+[Install]
+WantedBy=opencode-telegram-stack.target
