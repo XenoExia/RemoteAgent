@@ -12,6 +12,33 @@ function chunkText(text, maxLength = 3900) {
   return chunks;
 }
 
+const TELEGRAM_REQUEST_TIMEOUT_MS = 15000;
+
+function buildTimeoutError(label, timeoutMs) {
+  return new Error(`${label} timed out after ${timeoutMs}ms`);
+}
+
+async function fetchWithTimeout(url, options, timeoutMs, label) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(buildTimeoutError(label, timeoutMs)), timeoutMs);
+
+  try {
+    return await fetch(url, {
+      ...options,
+      signal: controller.signal
+    });
+  } catch (error) {
+    if (controller.signal.aborted) {
+      throw controller.signal.reason instanceof Error
+        ? controller.signal.reason
+        : buildTimeoutError(label, timeoutMs);
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export class TelegramClient {
   constructor({ token }) {
     this.token = token;
@@ -19,13 +46,13 @@ export class TelegramClient {
   }
 
   async request(method, body) {
-    const response = await fetch(`${this.baseUrl}/${method}`, {
+    const response = await fetchWithTimeout(`${this.baseUrl}/${method}`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json"
       },
       body: JSON.stringify(body)
-    });
+    }, TELEGRAM_REQUEST_TIMEOUT_MS, `Telegram request ${method}`);
 
     const payload = await response.json();
     if (!response.ok || !payload.ok) {
@@ -41,7 +68,8 @@ export class TelegramClient {
       allowed_updates: JSON.stringify(["message", "callback_query"])
     });
 
-    const response = await fetch(`${this.baseUrl}/getUpdates?${query.toString()}`);
+    const timeoutMs = (timeoutSeconds * 1000) + 5000;
+    const response = await fetchWithTimeout(`${this.baseUrl}/getUpdates?${query.toString()}`, undefined, timeoutMs, "Telegram getUpdates");
     const payload = await response.json();
     if (!response.ok || !payload.ok) {
       throw new Error(`Telegram request failed: ${payload.description || response.statusText}`);

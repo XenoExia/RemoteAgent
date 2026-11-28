@@ -1,11 +1,12 @@
-import fs from "node:fs";
-import path from "node:path";
 import process from "node:process";
 
+import { acquireBridgeLock, releaseBridgeLock } from "./bridge-lock.mjs";
 import { config } from "./config.mjs";
 import { OpenCodeClient } from "./opencode-client.mjs";
 import { StateStore } from "./state-store.mjs";
 import { TelegramClient } from "./telegram-client.mjs";
+import { processUpdatesLoop } from "./telegram-polling.mjs";
+import { replyWithFormattedError } from "./user-facing-errors.mjs";
 
 const telegram = new TelegramClient({ token: config.telegramBotToken });
 const opencode = new OpenCodeClient({
@@ -189,6 +190,49 @@ function rememberChat(message) {
   if (userId && chatId !== undefined && chatId !== null) {
     stateStore.setLastChatId(userId, chatId);
   }
+}
+
+async function acknowledgeCallbackQuery(callbackQuery, text = "处理中…") {
+  try {
+    await telegram.answerCallbackQuery(callbackQuery.id, text);
+  } catch (error) {
+    const messageText = error instanceof Error ? error.message : String(error);
+    console.error(`answerCallbackQuery failed for ${callbackQuery.id}`, messageText);
+  }
+}
+
+function getMonitorTargets() {
+  const targets = new Map();
+
+  for (const tracked of stateStore.getTrackedUsers()) {
+    if (!tracked.activeSessionId || tracked.lastChatId === null) {
+      continue;
+    }
+
+    const key = `${tracked.userId}:${tracked.activeSessionId}`;
+    targets.set(key, {
+      userId: tracked.userId,
+      chatId: tracked.lastChatId,
+      sessionId: tracked.activeSessionId
+    });
+  }
+
+  for (const pending of pendingOperations.values()) {
+    if (!pending?.userId || !pending?.sessionId || pending.chatId === null || pending.chatId === undefined) {
+      continue;
+    }
+
+    const key = `${pending.userId}:${pending.sessionId}`;
+    if (!targets.has(key)) {
+      targets.set(key, {
+        userId: pending.userId,
+        chatId: pending.chatId,
+        sessionId: pending.sessionId
+      });
+    }
+  }
+
+  return [...targets.values()];
 }
 
 async function primeSessionCursor(userId, sessionId) {
@@ -536,55 +580,60 @@ async function handleCallbackQuery(callbackQuery) {
     return;
   }
 
+  if (["open", "history", "resume"].includes(action) && !sessionId) {
+    await telegram.answerCallbackQuery(callbackQuery.id, "会话不存在");
+    return;
+  }
+
+  const ackTextByAction = {
+    list: "正在刷新列表…",
+    latest: "正在同步最近会话…",
+    open: "正在进入会话…",
+    history: "正在读取历史…",
+    resume: "正在发送继续指令…",
+    new: "正在新建会话…"
+  };
+
+  if (!ackTextByAction[action]) {
+    await telegram.answerCallbackQuery(callbackQuery.id, "未知操作");
+    return;
+  }
+
+  await acknowledgeCallbackQuery(callbackQuery, ackTextByAction[action]);
+
   try {
     switch (action) {
       case "list":
         await showSessions(message, { edit: true });
-        await telegram.answerCallbackQuery(callbackQuery.id, "已刷新会话列表");
         return;
       case "latest":
         await openLatestSession(message, { edit: true });
-        await telegram.answerCallbackQuery(callbackQuery.id, "已同步到最近会话");
         return;
       case "open":
-        if (!sessionId) {
-          await telegram.answerCallbackQuery(callbackQuery.id, "会话不存在");
-          return;
-        }
         await openSessionById(message, sessionId, { edit: true });
-        await telegram.answerCallbackQuery(callbackQuery.id, "已进入会话");
         return;
       case "history":
-        if (!sessionId) {
-          await telegram.answerCallbackQuery(callbackQuery.id, "会话不存在");
-          return;
-        }
         await opencode.getSession(sessionId);
         stateStore.setActiveSession(userId, sessionId);
         await primeSessionCursor(userId, sessionId);
         await handleHistory(message, "8", { edit: true });
-        await telegram.answerCallbackQuery(callbackQuery.id, "已显示最近消息");
         return;
       case "resume":
-        if (!sessionId) {
-          await telegram.answerCallbackQuery(callbackQuery.id, "会话不存在");
-          return;
-        }
         await opencode.getSession(sessionId);
         stateStore.setActiveSession(userId, sessionId);
         await handleResume(message);
-        await telegram.answerCallbackQuery(callbackQuery.id, "已发送继续指令");
         return;
       case "new":
         await handleNew(message, `手机远程会话 ${new Date().toLocaleString("zh-CN", { hour12: false })}`);
-        await telegram.answerCallbackQuery(callbackQuery.id, "已新建会话");
         return;
-      default:
-        await telegram.answerCallbackQuery(callbackQuery.id, "未知操作");
     }
   } catch (error) {
+    if (callbackQuery.message) {
+      await replyWithFormattedError(reply, callbackQuery.message, error);
+      return;
+    }
     const messageText = error instanceof Error ? error.message : String(error);
-    await telegram.answerCallbackQuery(callbackQuery.id, `操作失败：${messageText}`);
+    console.error(`callback operation failed for ${callbackQuery.id}`, messageText);
   }
 }
 
@@ -614,52 +663,39 @@ async function handleMessage(message) {
 }
 
 async function processUpdates() {
-  while (true) {
-    try {
-      const updates = await telegram.getUpdates(updateOffset, 30);
-      for (const update of updates) {
-        updateOffset = Math.max(updateOffset, update.update_id + 1);
-        const message = update.message;
-        const callbackQuery = update.callback_query;
-
-        try {
-          if (message) {
-            await handleMessage(message);
-            continue;
-          }
-
-          if (callbackQuery) {
-            await handleCallbackQuery(callbackQuery);
-          }
-        } catch (error) {
-          const messageText = error instanceof Error ? error.message : String(error);
-          if (message) {
-            await reply(message, `错误：${messageText}`);
-          } else if (callbackQuery?.message) {
-            await reply(callbackQuery.message, `错误：${messageText}`);
-          }
-        }
-      }
-    } catch (error) {
-      console.error("getUpdates failed", error);
-      await new Promise((resolve) => setTimeout(resolve, config.pollIntervalMs));
-    }
-  }
+  await processUpdatesLoop({
+    telegramClient: telegram,
+    handleMessage,
+    handleCallbackQuery,
+    reply,
+    getUpdateOffset: () => updateOffset,
+    setUpdateOffset: (nextOffset) => {
+      updateOffset = nextOffset;
+    },
+    pollIntervalMs: config.pollIntervalMs
+  });
 }
 
 async function monitorSessions() {
-  const trackedUsers = stateStore.getTrackedUsers();
-  for (const tracked of trackedUsers) {
-    if (!tracked.activeSessionId || tracked.lastChatId === null) {
-      continue;
-    }
+  for (const target of getMonitorTargets()) {
     try {
-      const messages = await opencode.getMessages(tracked.activeSessionId);
+      const messages = await opencode.getMessages(target.sessionId);
       const assistantMessages = opencode.getAssistantMessages(messages);
+      const lockKey = `${target.userId}:${target.sessionId}`;
+      const pending = pendingOperations.get(lockKey);
+      const hasReplyAfterAnchor = pending
+        ? assistantMessages.some((entry) => messages.indexOf(entry.message) >= pending.anchorCount)
+        : false;
+
+      if (hasReplyAfterAnchor) {
+        clearPendingOperationByLockKey(lockKey);
+      }
+
       if (assistantMessages.length === 0) {
         continue;
       }
-      const deliveredKey = stateStore.getLastDeliveredMessageKey(tracked.userId, tracked.activeSessionId);
+
+      const deliveredKey = stateStore.getLastDeliveredMessageKey(target.userId, target.sessionId);
       let startIndex = 0;
       if (deliveredKey) {
         const foundIndex = assistantMessages.findIndex((entry) => entry.key === deliveredKey);
@@ -668,21 +704,18 @@ async function monitorSessions() {
 
       const unseen = assistantMessages.slice(startIndex);
       for (const entry of unseen) {
-        await telegram.sendMessage(tracked.lastChatId, `【会话 ${tracked.activeSessionId}】\n${entry.text}`);
-        stateStore.setLastDeliveredMessageKey(tracked.userId, tracked.activeSessionId, entry.key);
-      }
-
-      const lockKey = `${tracked.userId}:${tracked.activeSessionId}`;
-      const pending = pendingOperations.get(lockKey);
-      if (pending) {
-        const hasReplyAfterAnchor = assistantMessages.some((entry) => messages.indexOf(entry.message) >= pending.anchorCount);
-        if (hasReplyAfterAnchor) {
-          clearPendingOperationByLockKey(lockKey);
+        try {
+          await telegram.sendMessage(target.chatId, `【会话 ${target.sessionId}】\n${entry.text}`);
+          stateStore.setLastDeliveredMessageKey(target.userId, target.sessionId, entry.key);
+        } catch (error) {
+          const messageText = error instanceof Error ? error.message : String(error);
+          console.error(`telegram delivery failed for session ${target.sessionId}`, messageText);
+          break;
         }
       }
     } catch (error) {
       const messageText = error instanceof Error ? error.message : String(error);
-      console.error("monitorSessions error", messageText);
+      console.error(`monitor fetch failed for session ${target.sessionId}`, messageText);
     }
   }
 
@@ -692,9 +725,10 @@ async function monitorSessions() {
     }
     clearPendingOperationByLockKey(lockKey);
     try {
-      await telegram.sendMessage(pending.chatId, `【会话 ${pending.sessionId}】\n等待超时，暂时还没有收到新的 assistant 文本输出。`);
+      await telegram.sendMessage(pending.chatId, `【会话 ${pending.sessionId}】\n等待超时：暂时还没有检测到新的 assistant 文本输出。你可以稍后重试，或发送 /history 查看当前进展。`);
     } catch (error) {
-      console.error("pending timeout notification failed", error);
+      const messageText = error instanceof Error ? error.message : String(error);
+      console.error(`timeout notification delivery failed for session ${pending.sessionId}`, messageText);
     }
   }
 }
@@ -714,35 +748,15 @@ function startMonitorLoop() {
 }
 
 function ensureSingleInstance() {
-  const lockDir = path.dirname(config.bridgeLockFile);
-  fs.mkdirSync(lockDir, { recursive: true });
-
-  try {
-    bridgeLockFd = fs.openSync(config.bridgeLockFile, "wx");
-    fs.writeFileSync(bridgeLockFd, String(process.pid), "utf8");
-  } catch (error) {
-    const messageText = error instanceof Error ? error.message : String(error);
-    throw new Error(`bridge 单实例锁获取失败，可能已有另一个 bridge 在运行：${messageText}`);
+  const lockState = acquireBridgeLock(config.bridgeLockFile);
+  bridgeLockFd = lockState.fd;
+  if (lockState.recoveredStaleLock) {
+    console.warn(`Recovered stale bridge lock (${lockState.staleLockReason}) at ${config.bridgeLockFile}`);
   }
 }
 
 function releaseSingleInstance() {
-  if (bridgeLockFd === null) {
-    return;
-  }
-
-  try {
-    fs.closeSync(bridgeLockFd);
-  } catch {
-    // ignore close errors on shutdown
-  }
-
-  try {
-    fs.unlinkSync(config.bridgeLockFile);
-  } catch {
-    // ignore unlink errors on shutdown
-  }
-
+  releaseBridgeLock(config.bridgeLockFile, bridgeLockFd);
   bridgeLockFd = null;
 }
 

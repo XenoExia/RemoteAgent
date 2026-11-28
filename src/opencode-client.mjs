@@ -1,5 +1,32 @@
 import crypto from "node:crypto";
 
+const OPENCODE_REQUEST_TIMEOUT_MS = 15000;
+
+function buildTimeoutError(label, timeoutMs) {
+  return new Error(`${label} timed out after ${timeoutMs}ms`);
+}
+
+async function fetchWithTimeout(url, options, timeoutMs, label) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(buildTimeoutError(label, timeoutMs)), timeoutMs);
+
+  try {
+    return await fetch(url, {
+      ...options,
+      signal: controller.signal
+    });
+  } catch (error) {
+    if (controller.signal.aborted) {
+      throw controller.signal.reason instanceof Error
+        ? controller.signal.reason
+        : buildTimeoutError(label, timeoutMs);
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function buildBasicAuthHeader(password) {
   if (!password) {
     return null;
@@ -12,6 +39,17 @@ function normalizeResponseData(payload) {
     return payload.data;
   }
   return payload;
+}
+
+function normalizeSessionListData(payload) {
+  const normalized = normalizeResponseData(payload);
+  if (Array.isArray(normalized)) {
+    return normalized;
+  }
+  if (normalized && typeof normalized === "object" && Array.isArray(normalized.sessions)) {
+    return normalized.sessions;
+  }
+  return [];
 }
 
 function tryParseJson(text) {
@@ -79,11 +117,11 @@ export class OpenCodeClient {
       headers.set("Content-Type", "application/json");
     }
 
-    const response = await fetch(`${this.baseUrl}${path}`, {
+    const response = await fetchWithTimeout(`${this.baseUrl}${path}`, {
       method: options.method ?? "GET",
       headers,
       body: hasBody ? JSON.stringify(options.body) : undefined
-    });
+    }, options.timeoutMs ?? OPENCODE_REQUEST_TIMEOUT_MS, `OpenCode request ${path}`);
 
     const text = await response.text();
     const payload = text ? tryParseJson(text) : null;
@@ -97,9 +135,8 @@ export class OpenCodeClient {
   }
 
   async listSessions() {
-    const payload = await this.request("/session");
-    const sessions = normalizeResponseData(payload);
-    return Array.isArray(sessions) ? sessions : [];
+    const payload = await this.request(`/session?directory=${encodeURIComponent(this.directory)}`);
+    return normalizeSessionListData(payload);
   }
 
   async getSession(sessionId) {

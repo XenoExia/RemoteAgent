@@ -1,2 +1,21 @@
 data/
 .env
+
+# Local runtime and smoke-test artifacts
+/*.log
+/*.exit
+/*.txt
+/*.html
+/windows/*.log
+
+# Local diagnostic JSON artifacts
+/bot-*.json
+/final*.json
+/getupdates-*.json
+/kill-winbots.json
+/opencode-http*.json
+/proxy-port-scan.json
+/retest-prompt.json
+/session-msgs.json
+/tg-*.json
+/verify-getupdates.json

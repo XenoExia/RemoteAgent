@@ -5,7 +5,8 @@
   "type": "module",
   "description": "Telegram bridge for remotely supervising and continuing local OpenCode sessions.",
   "scripts": {
-    "start": "node src/index.mjs"
+    "start": "node src/index.mjs",
+    "test": "node --test"
   },
   "engines": {
     "node": ">=18"
